@@ -5,6 +5,8 @@ __version__ = 'v0.0.1 2026-11-12'#
 import argparse
 from dataclasses import dataclass
 from functools import partial
+from numbers import Real
+from threading import Lock
 
 import nidaqmx
 from nidaqmx.constants import (
@@ -30,23 +32,26 @@ MODULE_TYPES = {
 
 @dataclass
 class Module:
-    """One supported module and its on-demand DAQmx task."""
+    """One supported module and its persistent input task, if applicable."""
     name: str
     model: str
     kind: str
     channels: list[str]
-    task: nidaqmx.Task
+    task: nidaqmx.Task | None
 
 
 class C_:
     """Container for server state."""
     pargs = None
     modules = []
+    output_lock = Lock()
 
 
 def close_tasks():
     """Release all DAQmx resources, including after partial initialization."""
     for module in C_.modules:
+        if module.task is None:
+            continue
         try:
             module.task.close()
         except Exception as exc:
@@ -89,9 +94,12 @@ def discover_modules():
             channels = [channel.name for channel in getattr(device, collection)]
             if not channels:
                 raise ValueError(f'{device.name}: no {kind} channels available')
-            task = nidaqmx.Task()
+            task = None if kind in ('AO', 'DO') else nidaqmx.Task()
             module = Module(device.name, model, kind, channels, task)
             C_.modules.append(module)
+            if task is None:
+                edev.printi(f'{device.name}: {model}, {kind}, {len(channels)} channels')
+                continue
             physical = ','.join(channels)
             if kind == 'TC':
                 task.ai_channels.add_ai_thrmcpl_chan(
@@ -101,14 +109,9 @@ def discover_modules():
             elif kind == 'AI':
                 task.ai_channels.add_ai_voltage_chan(
                     physical, min_val=-10.0, max_val=10.0)
-            elif kind == 'AO':
-                task.ao_channels.add_ao_voltage_chan(
-                    physical, min_val=-10.0, max_val=10.0)
             else:
-                channel_group = task.di_channels if kind == 'DI' else task.do_channels
-                add_channels = (channel_group.add_di_chan if kind == 'DI'
-                                else channel_group.add_do_chan)
-                add_channels(physical, line_grouping=LineGrouping.CHAN_PER_LINE)
+                task.di_channels.add_di_chan(
+                    physical, line_grouping=LineGrouping.CHAN_PER_LINE)
             edev.printi(f'{device.name}: {model}, {kind}, {len(channels)} channels')
         if selected_outputs != found_outputs:
             missing = ', '.join(sorted(selected_outputs - found_outputs))
@@ -145,27 +148,36 @@ def register_chassis(system, devices):
     return list(system.devices)
 
 
-def set_output(module, value, *_):
-    """Write a complete module vector, publishing only successful writes."""
-    try:
-        values = list(value)
-        if len(values) != len(module.channels):
-            raise ValueError(f'Expected {len(module.channels)} channel values')
-        if module.kind == 'DO':
-            if any(item not in (0, 1) for item in values):
-                raise ValueError('Digital outputs must be 0 or 1')
-            values = [bool(item) for item in values]
-        else:
-            values = [float(item) for item in values]
-            if any(not -10.0 <= item <= 10.0 for item in values):
-                raise ValueError('Analog outputs must be within -10 to 10 V')
-        module.task.write(values, auto_start=True, timeout=C_.pargs.timeout)
-        edev.publish(f'{module.name}:{module.kind}',
-                     [int(item) for item in values] if module.kind == 'DO' else values)
-        edev.publish(f'{module.name}:status', 'OK')
-    except Exception as exc:
-        edev.publish(f'{module.name}:status', str(exc))
-        raise
+def set_output(module, index, value, *_):
+    """Write one physical output channel, publishing only successful writes."""
+    with C_.output_lock:
+        try:
+            if not isinstance(value, Real):
+                raise ValueError('Output value must be a numeric scalar')
+            if module.kind == 'DO':
+                if value not in (0, 1):
+                    raise ValueError('Digital outputs must be 0 or 1')
+                command = bool(value)
+            else:
+                command = float(value)
+                if not -10.0 <= command <= 10.0:
+                    raise ValueError('Analog outputs must be within -10 to 10 V')
+            # Release the task after each write so other channels can use the module.
+            with nidaqmx.Task() as task:
+                physical = module.channels[index]
+                if module.kind == 'DO':
+                    task.do_channels.add_do_chan(
+                        physical, line_grouping=LineGrouping.CHAN_PER_LINE)
+                else:
+                    task.ao_channels.add_ao_voltage_chan(
+                        physical, min_val=-10.0, max_val=10.0)
+                task.write(command, auto_start=True, timeout=C_.pargs.timeout)
+            edev.publish(f'{module.name}:{module.kind}{index}',
+                         int(command) if module.kind == 'DO' else command)
+            edev.publish(f'{module.name}:status', 'OK')
+        except Exception as exc:
+            edev.publish(f'{module.name}:status', str(exc))
+            raise
 
 #````````````````````````````````````````````````````````````````````````````
 # Definitions of PVs, their types, units, limits, and setter functions are
@@ -187,16 +199,25 @@ def myPVDefs():
         options = {T: 'u8' if digital else 'f64'}
         if not digital:
             options[U] = 'C' if module.kind == 'TC' else 'V'
-        if writable:
-            options.update({F: 'W', SET: partial(set_output, module)})
         pv_defs.extend([
             [f'{module.name}:model', 'Installed module model', module.model],
-            [f'{module.name}:channels', 'Physical channels in array order', module.channels],
+            [f'{module.name}:channels', 'Physical channels in channel index order', module.channels],
             [f'{module.name}:status', 'Last I/O status',
              'Not written' if writable else 'Not read'],
-            [f'{module.name}:{module.kind}', f'{module.model} {module.kind} channels',
-             [0 if digital else 0.0] * len(module.channels), options],
         ])
+        if writable:
+            for index, channel in enumerate(module.channels):
+                pv_defs.append([
+                    f'{module.name}:{module.kind}{index}',
+                    f'{module.model} {module.kind} channel {channel}',
+                    0 if digital else 0.0,
+                    {**options, F: 'W', SET: partial(set_output, module, index)},
+                ])
+        else:
+            pv_defs.append([
+                f'{module.name}:{module.kind}', f'{module.model} {module.kind} channels',
+                [0 if digital else 0.0] * len(module.channels), options,
+            ])
     return pv_defs
 #,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,
 
@@ -206,6 +227,8 @@ def poll():
         if module.kind in ('AO', 'DO'):
             continue
         try:
+            if module.task is None:
+                raise RuntimeError(f'{module.name}: input task is not initialized')
             values = module.task.read(timeout=C_.pargs.timeout)
             if not isinstance(values, list):
                 values = [values]

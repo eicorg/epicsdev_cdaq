@@ -26,20 +26,22 @@ Discovery happens at startup; restart after changing installed modules.
 ## PVs
 
 The default prefix is `cdaq:0:`; use the positional device prefix and `--instance`
-to change it. For each discovered module, the server publishes an array PV:
+to change it. Inputs are array PVs; outputs have one writable scalar PV per
+channel, with zero-based indices:
 
 | Module | PV suffix | Values |
 | --- | --- | --- |
 | NI-9213 | `<module>:TC` | 16 thermocouple temperatures in degrees C |
 | NI-9201 | `<module>:AI` | 8 voltage inputs |
 | NI-9209 | `<module>:AI` | Voltage inputs reported by DAQmx |
-| NI-9263 | `<module>:AO` | 4 writable voltage outputs |
-| NI-9264 | `<module>:AO` | 16 writable voltage outputs |
+| NI-9263 | `<module>:AO0` through `<module>:AO3` | One voltage output per PV |
+| NI-9264 | `<module>:AO0` through `<module>:AO15` | One voltage output per PV |
 | NI-9401 | `<module>:DI` | 8 digital inputs, 0 or 1 |
+| NI-9401 (output mode) | `<module>:DO0` through `<module>:DO7` | One digital output per PV, 0 or 1 |
 
 For example, `cdaq:0:cDAQ1Mod1:TC`. The `modules` PV lists supported module
 names. Each module also has `:model`, `:channels` (physical channel names in
-array order), and `:status` PVs. Input errors update status without stopping
+channel index order), and `:status` PVs. Input errors update status without stopping
 other modules. Input values remain at their last reading on error; check status
 before relying on them. Reads are on demand, not synchronized waveform acquisition.
 
@@ -55,15 +57,29 @@ NI-9401 defaults to input. To configure a whole module as output:
 uv run epicsdev-cdaq --chassis cDAQ1 --digital-output cDAQ1Mod4
 ```
 
-This replaces that module's `:DI` PV with a writable `:DO` PV. Repeat the
+This replaces that module's `:DI` PV with writable `:DO0`, `:DO1`, etc. PVs. Repeat the
 option for additional modules. Mixed input/output directions within one module
 are not supported.
 
-Write a complete channel array to `:AO` or `:DO`; incorrect lengths and values
-are rejected. Output PVs report the last successful command, not hardware
+Write a scalar voltage to `:AO0`, `:AO1`, etc., or a scalar 0 or 1 to `:DO0`,
+`:DO1`, etc.; arrays and invalid values are rejected. The old `:AO` and `:DO`
+array PVs are no longer provided. Each write uses a single-channel on-demand
+DAQmx task, closed after the write, and commands only that physical channel;
+other channels are not written or initialized to zero.
+For example, `cdaq:0:cDAQ1Mod3:AO0` controls the first channel listed in that
+module's `:channels` PV. Output PVs report the last successful command, not hardware
 readback. Initial zero values are placeholders until the first write, indicated
-by `:status = Not written`. The server does not write outputs during startup or
+by the initial `:status = Not written`. Status is module-wide: an `OK` status
+does not mean every output channel has been written. The server does not write outputs during startup or
 restore output commands from autosave. Stopping polling does not reset outputs;
 shutdown behavior follows the device and driver configuration.
 
 Use `--timeout` to change the DAQmx I/O timeout (default 10 seconds).
+
+## Tests
+
+Run hardware-free regression tests with the project dependencies installed:
+
+```sh
+uv run python -m unittest discover -s tests -v
+```
