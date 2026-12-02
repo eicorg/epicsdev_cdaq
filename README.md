@@ -1,4 +1,4 @@
-# cDAQ EPICS PVAccess Server. Under Development.
+# cDAQ EPICS PVAccess Server
 
 Requires the NI-DAQmx system driver. The Python `nidaqmx` dependency does not
 install the system driver. At startup, the server registers the network chassis
